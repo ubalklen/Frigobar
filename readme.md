@@ -121,7 +121,3 @@ A common technique to distribute Python apps is to "freeze" them using tools lik
 2. Because dependency resolution is hard, the frozen app may contain more or less dependencies than it needs. Fewer dependencies lead to the dreaded "working-app-that-stop-working-when-you-freeze-it" situations. Unnecessary dependencies lead to bloated apps.
 
 Frigobar avoids those problems by postponing the download of the Python interpreter and all the dependencies to the first time the user runs the app, making the app the smallest it can be. Under the hood, Frigobar uses uv, an extremely fast Python package installer and resolver. This ensures a robust and reproducible environment setup.
-
-## Publishing
-
-Refresh the release lock with `uv --no-config lock --python 3.13 --default-index https://pypi.org/simple` in an environment without index overrides. The publishing workflow verifies that the source archive contains the committed lock, that it uses only public PyPI URLs, and that `uv sync --locked` works from the extracted archive.
