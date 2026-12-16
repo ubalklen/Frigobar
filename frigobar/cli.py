@@ -1,6 +1,7 @@
 import argparse
 import os
 import warnings
+from subprocess import list2cmdline
 
 from frigobar import frigobar
 
@@ -74,6 +75,14 @@ def main():
         help=(
             "Preview files and the 'uv run' command without writing the distribution or "
             "using the network."
+        ),
+    )
+    parser.add_argument(
+        "--prefetch",
+        action="store_true",
+        help=(
+            "Download uv, managed Python and dependencies to the distribution, making it "
+            "faster on the first run, but larger."
         ),
     )
     parser.add_argument(
@@ -162,6 +171,7 @@ def main():
                 env_vars=env_vars,
                 include=args.include,
                 exclude=args.exclude,
+                prefetch=args.prefetch,
             )
             run_directory = os.path.join(os.path.dirname(plan.bat_file), plan.run_directory)
             print(f"Dry run: would create {plan.bat_file}")
@@ -177,6 +187,14 @@ def main():
             else:
                 version, source = uv_pin
                 print(f"Would use uv {version} (from {source}).")
+            if plan.prefetch_args:
+                command = list2cmdline(plan.prefetch_args)
+                if plan.prefetch_args[0] == "venv":
+                    command += ' "<temporary environment>"'
+                print(
+                    "Would verify runtime\\uv.exe and populate runtime\\python and runtime\\cache."
+                )
+                print(f"Would run 'uv {command}' without running the app or shipping a venv.")
             print("The uv release, checksum and lockfile are not verified in a dry run.")
             return
         result = frigobar.create_frigobar(
@@ -184,6 +202,7 @@ def main():
             env_vars=env_vars,
             include=args.include,
             exclude=args.exclude,
+            prefetch=args.prefetch,
         )
     except Exception as e:
         parser.exit(1, f"Error: {e}\n")
@@ -196,6 +215,8 @@ def main():
     checksum = "" if result.uv_sha256 else ", without checksum verification"
     print(f"It uses uv {result.uv_version} (from {result.uv_version_source}{checksum})")
     print(f"It runs 'uv run {result.run_args}' from {run_directory}")
+    if args.prefetch:
+        print("It includes verified runtime\\uv.exe, managed Python and the uv cache.")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import os
 import re
 import shutil
@@ -6,10 +7,12 @@ import stat
 import tomllib
 import warnings
 from collections.abc import Sequence
-from subprocess import CalledProcessError, Popen, run
+from subprocess import CalledProcessError, Popen, list2cmdline, run
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
 import pathspec
 
@@ -295,7 +298,7 @@ def _uv_archive_url(version: str) -> str:
     return f"{UV_RELEASES_URL}/download/{version}/{UV_ASSET}"
 
 
-def _fetch_uv_sha256(version):
+def _fetch_uv_sha256(version, *, required=False):
     """Return the SHA-256 of the uv release, or None if it can't be downloaded."""
     url = f"{_uv_archive_url(version)}.sha256"
     try:
@@ -307,12 +310,28 @@ def _fetch_uv_sha256(version):
     except URLError as e:
         if isinstance(e, HTTPError) and e.code == 404:
             raise Exception(f"uv {version} was not found in {UV_RELEASES_URL}") from e
+        if required:
+            raise ValueError(f"Could not download the checksum of uv {version}: {e}") from e
         warnings.warn(
             f"Could not download the checksum of uv {version} ({getattr(e, 'reason', e)}). "
             "The distribution will download uv without verifying it.",
             stacklevel=3,
         )
         return None
+
+
+def _download_uv(version: str, sha256: str, directory: str) -> None:
+    try:
+        with TemporaryFile() as archive:
+            with urlopen(_uv_archive_url(version), timeout=30) as response:
+                shutil.copyfileobj(response, archive)
+            archive.seek(0)
+            if hashlib.file_digest(archive, "sha256").hexdigest() != sha256:
+                raise ValueError(f"Checksum mismatch for uv {version}.")
+            with ZipFile(archive) as release:
+                release.extract("uv.exe", directory)
+    except (OSError, BadZipFile, KeyError) as e:
+        raise ValueError(f"Could not download or extract uv {version}: {e}") from e
 
 
 def _local_uv_version(uv_version: str | None) -> tuple[str, str] | None:
@@ -350,6 +369,7 @@ class _DistributionPlan(NamedTuple):
     source_directory: str
     files: tuple[str, ...]
     total_size: int
+    prefetch_args: tuple[str, ...] | None
 
 
 def _format_env_vars(env_vars):
@@ -379,6 +399,7 @@ def _plan_distribution(
     check_lockfile: bool,
     include: Sequence[str],
     exclude: Sequence[str],
+    prefetch: bool,
 ) -> _DistributionPlan:
     script_path = os.path.abspath(script_path)
     if not os.path.isfile(script_path):
@@ -435,7 +456,9 @@ def _plan_distribution(
             )
 
     has_inline_metadata = False
-    if pyproject_path and "pyproject.toml" not in excluded_metadata and not run_template:
+    if prefetch or (
+        pyproject_path and "pyproject.toml" not in excluded_metadata and not run_template
+    ):
         has_inline_metadata = _has_inline_metadata(script_path)
     # uv ignores the project when running a script with inline metadata directly
     if (
@@ -476,6 +499,17 @@ def _plan_distribution(
     run_directory = "app"
     run_args = (run_template or "{script}").replace("{script}", f'"{rel_script_path}"')
 
+    prefetch_args = None
+    if prefetch:
+        if has_inline_metadata:
+            prefetch_args = ("sync", "--script", rel_script_path, "--active")
+        elif any(os.path.normcase(f) == "pyproject.toml" for f in files):
+            prefetch_args = ("sync",)
+        else:
+            prefetch_args = ("venv", "--no-project")
+        if run_template:
+            warnings.warn("--prefetch does not use custom --uv-run arguments.", stacklevel=3)
+
     script_basename = os.path.splitext(os.path.basename(script_path))[0]
     bat_file = os.path.join(target_directory, f"{script_basename}.bat")
     return _DistributionPlan(
@@ -485,7 +519,45 @@ def _plan_distribution(
         source_directory,
         planned_files,
         total_size,
+        prefetch_args,
     )
+
+
+def _prefetch_runtime(
+    runtime_dir: str, app_dir: str, args: tuple[str, ...], env_vars: dict[str, str] | None
+) -> None:
+    env = os.environ | {name.upper(): value for name, value in (env_vars or {}).items()}
+    python_dir = os.path.join(runtime_dir, "python")
+    # Do not let the generator's active environment or project redirect the sync.
+    for name in ("VIRTUAL_ENV", "UV_PROJECT", "UV_WORKING_DIR", "UV_NO_MANAGED_PYTHON"):
+        env.pop(name, None)
+    env.update(
+        UV_CACHE_DIR=os.path.join(runtime_dir, "cache"),
+        UV_PYTHON_INSTALL_DIR=python_dir,
+        UV_MANAGED_PYTHON="1",
+        UV_NO_CACHE="0",
+        UV_PYTHON_INSTALL_REGISTRY="0",
+        UV_PYTHON_NO_REGISTRY="1",
+    )
+
+    # A venv records absolute paths. Keep it outside the distribution for all three modes.
+    with TemporaryDirectory(prefix="frigobar-") as temp_dir:
+        venv = os.path.join(temp_dir, ".venv")
+        env["UV_PROJECT_ENVIRONMENT"] = venv
+        if args[0] == "venv":
+            args = (*args, venv)
+        elif "--script" in args:
+            env["VIRTUAL_ENV"] = venv
+        try:
+            run([os.path.join(runtime_dir, "uv.exe"), *args], cwd=app_dir, env=env, check=True)
+        except (CalledProcessError, OSError) as e:
+            raise ValueError(f"Prefetch failed while running uv {list2cmdline(args)}: {e}") from e
+
+    # uv's minor-version aliases on Windows are absolute junctions, not portable installs.
+    with os.scandir(python_dir) as entries:
+        for entry in entries:
+            if entry.stat(follow_symlinks=False).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                os.rmdir(entry.path)
 
 
 def preview_frigobar(
@@ -497,6 +569,7 @@ def preview_frigobar(
     *,
     include: Sequence[str] = (),
     exclude: Sequence[str] = (),
+    prefetch: bool = False,
 ) -> tuple[_DistributionPlan, tuple[str, str] | None]:
     """Plan the distribution without writing files or contacting GitHub."""
     _format_env_vars(env_vars)
@@ -507,6 +580,7 @@ def preview_frigobar(
         check_lockfile=False,
         include=include,
         exclude=exclude,
+        prefetch=prefetch,
     )
     return plan, _local_uv_version(uv_version)
 
@@ -520,7 +594,10 @@ def create_frigobar(
     *,
     include: Sequence[str] = (),
     exclude: Sequence[str] = (),
+    prefetch: bool = False,
 ) -> Frigobar:
+    if prefetch and os.name != "nt":
+        raise ValueError("--prefetch requires Windows to run the pinned uv.exe.")
     env_vars_lines = _format_env_vars(env_vars)
     plan = _plan_distribution(
         script_path,
@@ -529,12 +606,15 @@ def create_frigobar(
         check_lockfile=True,
         include=include,
         exclude=exclude,
+        prefetch=prefetch,
     )
     version, uv_version_source = _local_uv_version(uv_version) or (
         _latest_uv_version(),
         "latest release",
     )
-    uv_sha256 = _fetch_uv_sha256(version)
+    uv_sha256 = _fetch_uv_sha256(version, required=True) if prefetch else _fetch_uv_sha256(version)
+    if prefetch and not (uv_sha256 and re.fullmatch(r"[0-9a-f]{64}", uv_sha256)):
+        raise ValueError(f"A valid SHA-256 checksum for uv {version} is required for --prefetch.")
 
     # Plan before creating the target so it never copies itself, even inside the app.
     directory = os.path.dirname(plan.bat_file)
@@ -544,6 +624,11 @@ def create_frigobar(
         destination = os.path.join(app_dir, rel_path)
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         shutil.copy2(os.path.join(plan.source_directory, rel_path), destination)
+
+    if plan.prefetch_args and uv_sha256:
+        runtime_dir = os.path.join(directory, "runtime")
+        _download_uv(version, uv_sha256, runtime_dir)
+        _prefetch_runtime(runtime_dir, app_dir, plan.prefetch_args, env_vars)
 
     uv_verify = ""
     if uv_sha256:
