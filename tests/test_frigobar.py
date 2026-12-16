@@ -4,6 +4,7 @@ import subprocess
 import warnings
 from os import path
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -20,6 +21,22 @@ def delete_test_frigobar():
     shutil.rmtree(target_dir, ignore_errors=True)
     yield
     shutil.rmtree(target_dir, ignore_errors=True)
+
+
+FAKE_SHA256 = "ab" * 32
+# Captured before the autouse fixture replaces it
+real_fetch_uv_sha256 = frigobar._fetch_uv_sha256
+
+
+@pytest.fixture(autouse=True)
+def no_network():
+    """Pin uv without touching the network or the local uv installation"""
+    with (
+        patch("frigobar.frigobar._installed_uv_version", return_value="0.11.28"),
+        patch("frigobar.frigobar._latest_uv_version", return_value="0.13.13"),
+        patch("frigobar.frigobar._fetch_uv_sha256", return_value=FAKE_SHA256) as fetch,
+    ):
+        yield fetch
 
 
 @pytest.fixture
@@ -65,7 +82,7 @@ def test_create_frigobar_copies_project_honoring_gitignore():
 
     content = _read_bat(target_dir, "script.bat")
     assert 'cd /d "%~dp0app"' in content
-    assert '%UV_CMD% run "script.py"' in content
+    assert '"%~dp0runtime\\uv.exe" run "script.py"' in content
     assert "PYTHONPATH" not in content
 
 
@@ -95,7 +112,7 @@ def test_script_without_pyproject_is_copied_alone(tmp_path):
 
     assert os.listdir(target / "app") == ["main.py"]
     assert (result.file_count, result.total_size) == (1, len("print('hello')"))
-    assert '%UV_CMD% run "main.py"' in _read_bat(target)
+    assert '"%~dp0runtime\\uv.exe" run "main.py"' in _read_bat(target)
 
 
 @pytest.mark.parametrize("git", [True, False])
@@ -196,7 +213,7 @@ def test_project_metadata_follows_gitignore(tmp_path, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", ["default", "inline", "custom"])
-def test_ignored_pyproject_keeps_the_project_root(tmp_path, mode):
+def test_ignored_pyproject_keeps_the_project_root(tmp_path, mode, no_network):
     source, src = _make_project(tmp_path, PYPROJECT)
     (source / ".gitignore").write_text("/pyproject.toml\n")
     script = src / "main.py"
@@ -212,6 +229,7 @@ def test_ignored_pyproject_keeps_the_project_root(tmp_path, mode):
             ):
                 frigobar.create_frigobar(str(script), str(target))
             assert not target.exists()
+            no_network.assert_not_called()
             return
 
         with warnings.catch_warnings(record=True) as emitted:
@@ -257,11 +275,11 @@ def test_format_size(size, expected):
     [
         (
             "gunicorn --chdir src my_app.main:app --workers 4",
-            '%UV_CMD% run gunicorn --chdir src my_app.main:app --workers 4',
+            '"%~dp0runtime\\uv.exe" run gunicorn --chdir src my_app.main:app --workers 4',
         ),
         (
             "--python 3.12 streamlit run {script} --server.port 8501",
-            '%UV_CMD% run --python 3.12 streamlit run "script.py" --server.port 8501',
+            '"%~dp0runtime\\uv.exe" run --python 3.12 streamlit run "script.py" --server.port 8501',
         ),
     ],
 )
@@ -271,7 +289,7 @@ def test_create_frigobar_with_run_template(run_template, expected):
     )
 
     assert expected in _read_bat(target_dir, "script.bat")
-    assert f'%UV_CMD% run {result.run_args}' == expected
+    assert f'"%~dp0runtime\\uv.exe" run {result.run_args}' == expected
 
 
 def _make_flat_project(tmp_path):
@@ -434,7 +452,7 @@ def test_pyproject_in_parent_directory_is_discovered(tmp_path):
     assert (target / "app" / "src" / "main.py").exists()
     content = _read_bat(target)
     assert 'cd /d "%~dp0app"' in content
-    assert '%UV_CMD% run "src\\main.py"' in content
+    assert '"%~dp0runtime\\uv.exe" run "src\\main.py"' in content
 
 
 def test_package_project_ships_files_needed_to_build_it(tmp_path):
@@ -474,7 +492,7 @@ def test_uv_lock_and_python_version_are_shipped(tmp_path):
     check.assert_called_once_with(str(src_dir))
     assert (target / "app" / "uv.lock").read_text() == "lock"
     assert (target / "app" / ".python-version").read_text() == "3.12"
-    assert '%UV_CMD% run "main.py"' in _read_bat(target)
+    assert '"%~dp0runtime\\uv.exe" run "main.py"' in _read_bat(target)
 
 
 def test_outdated_uv_lock_warns_and_is_still_shipped(tmp_path):
@@ -536,7 +554,62 @@ def test_inline_metadata_script_in_project(tmp_path):
 
     check.assert_not_called()
     assert (target / "app" / "pyproject.toml").exists()
-    assert '%UV_CMD% run "src\\main.py"' in _read_bat(target)
+    assert '"%~dp0runtime\\uv.exe" run "src\\main.py"' in _read_bat(target)
+
+
+@pytest.mark.parametrize(
+    "uv_version, installed, expected",
+    [
+        ("0.9.0", "0.11.28", ("0.9.0", "--uv-version")),
+        (None, "0.11.28", ("0.11.28", "your uv installation")),
+        (None, None, ("0.13.13", "latest release")),
+    ],
+)
+def test_uv_version_is_pinned_with_checksum(no_network, uv_version, installed, expected):
+    with patch("frigobar.frigobar._installed_uv_version", return_value=installed):
+        result = frigobar.create_frigobar(
+            script_path=script_path, target_directory=target_dir, uv_version=uv_version
+        )
+
+    version = expected[0]
+    assert (result.uv_version, result.uv_version_source) == expected
+    no_network.assert_called_once_with(version)
+    content = _read_bat(target_dir, "script.bat")
+    assert f"releases/download/{version}/uv-x86_64-pc-windows-msvc.zip" in content
+    assert f"-ne '{FAKE_SHA256}'" in content
+    assert "where uv" not in content
+
+
+def test_invalid_uv_version_raises_before_creating_anything():
+    with pytest.raises(Exception, match="Invalid uv version"):
+        frigobar.create_frigobar(
+            script_path=script_path, target_directory=target_dir, uv_version="1.0' & calc"
+        )
+
+    assert not path.exists(target_dir)
+
+
+def test_fetch_uv_sha256_reports_missing_version():
+    error = HTTPError("url", 404, "Not Found", None, None)
+    with (
+        patch("frigobar.frigobar.urlopen", side_effect=error),
+        pytest.raises(Exception, match="uv 9.9.9 was not found"),
+    ):
+        real_fetch_uv_sha256("9.9.9")
+
+
+def test_offline_generation_skips_checksum_with_warning():
+    with (
+        patch("frigobar.frigobar._fetch_uv_sha256", real_fetch_uv_sha256),
+        patch("frigobar.frigobar.urlopen", side_effect=URLError("offline")),
+        pytest.warns(UserWarning, match="without verifying it"),
+    ):
+        result = frigobar.create_frigobar(script_path=script_path, target_directory=target_dir)
+
+    assert result.uv_sha256 is None
+    content = _read_bat(target_dir, "script.bat")
+    assert "releases/download/0.11.28/uv-x86_64-pc-windows-msvc.zip" in content
+    assert "Get-FileHash" not in content
 
 
 def test_cli_prints_summary(tmp_path, capsys):
@@ -574,8 +647,80 @@ def test_cli_uv_run_arguments(tmp_path, capsys):
     ):
         cli.main()
 
-    assert '%UV_CMD% run --python 3.12 "main.py"' in _read_bat(target)
+    assert '"%~dp0runtime\\uv.exe" run --python 3.12 "main.py"' in _read_bat(target)
     assert "It runs 'uv run --python 3.12 \"main.py\"'" in capsys.readouterr().out
+
+
+def test_create_frigobar_uses_local_uv_runtime_by_default(tmp_path):
+    script = tmp_path / "main.py"
+    script.write_text("print('hello')")
+    target = tmp_path / "app distribution"
+
+    frigobar.create_frigobar(script_path=str(script), target_directory=str(target))
+
+    setup = _read_bat(target).split('if not exist "runtime\\uv.exe"', 1)[0].splitlines()
+    assert setup[1] == "setlocal"
+    assert 'set "UV_CACHE_DIR=%~dp0runtime\\cache"' in setup
+    assert 'set "UV_PYTHON_INSTALL_DIR=%~dp0runtime\\python"' in setup
+    assert 'set "UV_MANAGED_PYTHON=1"' in setup
+    assert not (target / "runtime").exists()
+
+
+def test_create_frigobar_sets_env_vars_before_uv_bootstrap():
+    env_vars = {
+        "MY_VAR": "hello world",
+        "PATH_VAR": "C:\\some\\path",
+        "SPECIAL": "a%b|c&d^e<f>g(h)",
+    }
+    frigobar.create_frigobar(
+        script_path=script_path, target_directory=target_dir, env_vars=env_vars
+    )
+
+    content = _read_bat(target_dir, "script.bat")
+    assert 'set "MY_VAR=hello world"' in content
+    assert 'set "PATH_VAR=C:\\some\\path"' in content
+    assert 'set "SPECIAL=a%%b|c&d^e<f>g(h)"' in content
+    assert content.index('set "MY_VAR=') < content.index('if not exist "runtime\\uv.exe"')
+    assert content.index('set "MY_VAR=') < content.index('"%~dp0runtime\\uv.exe" run')
+
+
+@pytest.mark.parametrize(
+    "env_vars, error",
+    [
+        ({"A & calc": "x"}, "Invalid environment variable name"),
+        ({"1VAR": "x"}, "Invalid environment variable name"),
+        ({"VAR": 'x" & calc & "'}, "cannot contain double quotes"),
+        ({"VAR": "x\r\ncalc"}, "cannot contain double quotes or line breaks"),
+    ],
+)
+def test_create_frigobar_rejects_unsafe_env_vars(env_vars, error):
+    with pytest.raises(Exception, match=error):
+        frigobar.create_frigobar(
+            script_path=script_path, target_directory=target_dir, env_vars=env_vars
+        )
+
+    assert not path.exists(target_dir)
+
+
+def test_cli_env_var(tmp_path):
+    source_dir = tmp_path / "project"
+    source_dir.mkdir()
+    (source_dir / "main.py").write_text("print('hello')")
+    target = tmp_path / "dist"
+
+    argv = ["frigobar", str(source_dir / "main.py"), str(target)]
+    argv += ["-e", "MY_VAR=a=b", "--env-var", "EMPTY=", "-e", r"UV_CACHE_DIR=C:\Shared UV Cache"]
+    with patch("sys.argv", argv):
+        cli.main()
+
+    content = _read_bat(target)
+    assert 'set "MY_VAR=a=b"' in content
+    assert 'set "EMPTY="' in content
+    assert (
+        content.index('set "UV_CACHE_DIR=%~dp0runtime\\cache"')
+        < content.index(r'set "UV_CACHE_DIR=C:\Shared UV Cache"')
+        < content.index('if not exist "runtime\\uv.exe"')
+    )
 
 
 def test_cli_env_var_without_value_fails(capsys):

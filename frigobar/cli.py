@@ -80,13 +80,23 @@ def main():
         ),
     )
     parser.add_argument(
+        "--uv-version",
+        default=None,
+        metavar="X.Y.Z",
+        help=(
+            "Version of uv that the distribution downloads and uses. Defaults to the version "
+            "of uv installed on this machine or, without one, to the latest uv release."
+        ),
+    )
+    parser.add_argument(
         "-e",
         "--env-var",
         action="append",
         default=[],
         metavar="KEY=VALUE",
         help=(
-            "Set an environment variable in the generated batch file. "
+            "Set an environment variable near the start of the batch file, before uv is "
+            "downloaded if needed, so it applies to the bootstrap, uv, and the app. "
             "Can be used multiple times. Values are stored as plain text in the batch file, "
             "so don't use it for secrets. "
             "Example: -e MY_VAR=value -e ANOTHER_VAR=123"
@@ -115,7 +125,7 @@ def main():
     warnings.formatwarning = _format_warning
     try:
         result = frigobar.create_frigobar(
-            args.script_path, args.target_directory, args.run_template,
+            args.script_path, args.target_directory, args.run_template, args.uv_version,
             env_vars=env_vars,
         )
     except Exception as e:
@@ -126,6 +136,8 @@ def main():
         f"It contains {result.file_count} files ({frigobar.format_size(result.total_size)}) "
         f"copied from {result.source_directory}"
     )
+    checksum = "" if result.uv_sha256 else ", without checksum verification"
+    print(f"It uses uv {result.uv_version} (from {result.uv_version_source}{checksum})")
     print(f"It runs 'uv run {result.run_args}' from {run_directory}")
 
 

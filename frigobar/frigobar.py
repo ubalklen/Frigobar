@@ -6,6 +6,8 @@ import tomllib
 import warnings
 from subprocess import CalledProcessError, Popen, run
 from typing import NamedTuple
+from urllib.error import HTTPError, URLError
+from urllib.request import urlopen
 
 import pathspec
 
@@ -13,32 +15,33 @@ ALWAYS_EXCLUDED = {".git"}
 # Apps above this size trigger a warning, as they likely contain unwanted files
 LARGE_APP_SIZE = 100 * 1024 * 1024
 
+UV_RELEASES_URL = "https://github.com/astral-sh/uv/releases"
+UV_ASSET = "uv-x86_64-pc-windows-msvc.zip"
+UV_VERSION_REGEX = re.compile(r"^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$")
+ENV_VAR_NAME_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# The distribution always uses its own pinned uv.exe, verified against a SHA-256 hash when
+# it was available at generation time ({uv_verify}).
 BATCH_TEMPLATE = """@echo off
 setlocal
 cd /d "%~dp0"
 
-echo Checking uv installation...
-
-REM Check if uv is in PATH or in the current directory
-where uv >nul 2>nul
-if %ERRORLEVEL% NEQ 0 (
-    if not exist uv.exe (
-        echo uv not found. Downloading uv...
-        powershell -Command "Invoke-WebRequest -Uri 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile 'uv.zip'; Expand-Archive 'uv.zip' -DestinationPath '.' -Force; Remove-Item 'uv.zip'"
+set "UV_CACHE_DIR=%~dp0runtime\\cache"
+set "UV_PYTHON_INSTALL_DIR=%~dp0runtime\\python"
+set "UV_MANAGED_PYTHON=1"
+{env_vars}
+if not exist "runtime\\uv.exe" (
+    echo Downloading uv {uv_version}...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Path 'runtime' -Force | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri '{uv_url}' -OutFile 'runtime\\uv.zip'; {uv_verify}Expand-Archive 'runtime\\uv.zip' -DestinationPath 'runtime' -Force; Remove-Item 'runtime\\uv.zip'"
+    if errorlevel 1 (
+        echo Failed to download uv.
+        pause
+        exit /b 1
     )
 )
-
-{env_vars}
 echo Running app...
-REM If downloaded locally, use .\\uv.exe, otherwise try system uv
-if exist uv.exe (
-    set UV_CMD="%~dp0uv.exe"
-) else (
-    set UV_CMD=uv
-)
-
 cd /d "%~dp0{run_directory}"
-%UV_CMD% run {run_args}
+"%~dp0runtime\\uv.exe" run {run_args}
 pause
 """
 
@@ -230,12 +233,76 @@ def _check_lockfile(project_dir):
         )
 
 
+def _installed_uv_version():
+    uv = shutil.which("uv")
+    if uv is None:
+        return None
+    try:
+        result = run([uv, "--version"], check=True, capture_output=True, text=True)
+    except (CalledProcessError, OSError):
+        return None
+    match = re.match(r"uv (\S+)", result.stdout.strip())
+    return match.group(1) if match else None
+
+
+def _latest_uv_version():
+    try:
+        with urlopen(f"{UV_RELEASES_URL}/latest", timeout=30) as response:
+            # GitHub redirects to .../releases/tag/<version>
+            return response.geturl().rstrip("/").rsplit("/", 1)[-1]
+    except URLError as e:
+        raise Exception(
+            f"Could not find the latest uv release ({getattr(e, 'reason', e)}). "
+            "Pass a version with --uv-version."
+        ) from e
+
+
+def _uv_archive_url(version: str) -> str:
+    return f"{UV_RELEASES_URL}/download/{version}/{UV_ASSET}"
+
+
+def _fetch_uv_sha256(version):
+    """Return the SHA-256 of the uv release, or None if it can't be downloaded."""
+    url = f"{_uv_archive_url(version)}.sha256"
+    try:
+        with urlopen(url, timeout=30) as response:
+            fields = response.read().decode("utf-8").split()
+            if not fields:
+                raise ValueError(f"The SHA-256 checksum for uv {version} is empty.")
+            return fields[0].lower()
+    except URLError as e:
+        if isinstance(e, HTTPError) and e.code == 404:
+            raise Exception(f"uv {version} was not found in {UV_RELEASES_URL}") from e
+        warnings.warn(
+            f"Could not download the checksum of uv {version} ({getattr(e, 'reason', e)}). "
+            "The distribution will download uv without verifying it.",
+            stacklevel=3,
+        )
+        return None
+
+
+def _local_uv_version(uv_version: str | None) -> tuple[str, str] | None:
+    """Return the uv pin and its source if they can be determined without the network."""
+    if uv_version:
+        if not UV_VERSION_REGEX.match(uv_version):
+            raise Exception(f"Invalid uv version: {uv_version}. Expected X.Y.Z")
+        return uv_version, "--uv-version"
+    installed = _installed_uv_version()
+    if installed:
+        return installed, "your uv installation"
+    return None
+
+
 class Frigobar(NamedTuple):
     bat_file: str
     # Directory, relative to the distribution, where `uv run` is executed
     run_directory: str
     # Arguments passed to `uv run`
     run_args: str
+    # Pinned uv version, where it came from and its checksum (None if unavailable)
+    uv_version: str
+    uv_version_source: str
+    uv_sha256: str | None
     # Directory the app was copied from, and the number and total size of the copied files
     source_directory: str
     file_count: int
@@ -252,13 +319,22 @@ class _DistributionPlan(NamedTuple):
 
 
 def _format_env_vars(env_vars):
-    def escape_batch_value(value):
-        value = value.replace("%", "%%")
-        for char in "^&|<>()":
-            value = value.replace(char, f"^{char}")
-        return value
-
-    return "".join(f"set {key}={escape_batch_value(value)}\n" for key, value in (env_vars or {}).items())
+    """Return the batch lines that set env_vars, as literal values."""
+    lines = []
+    for name, value in (env_vars or {}).items():
+        if not ENV_VAR_NAME_REGEX.match(name):
+            raise Exception(
+                f"Invalid environment variable name: {name!r}. "
+                "Use only letters, digits and underscores, not starting with a digit."
+            )
+        if any(char in value for char in '"\r\n'):
+            raise Exception(
+                f"The value of the environment variable {name} cannot contain double quotes "
+                "or line breaks."
+            )
+        # Inside `set "NAME=value"`, only % is special
+        lines.append(f'set "{name}={value.replace("%", "%%")}"\n')
+    return "".join(lines)
 
 
 def _plan_distribution(
@@ -348,6 +424,7 @@ def create_frigobar(
     script_path: str,
     target_directory: str = "frigobar",
     run_template: str | None = None,
+    uv_version: str | None = None,
     env_vars: dict[str, str] | None = None,
 ) -> Frigobar:
     env_vars_lines = _format_env_vars(env_vars)
@@ -356,6 +433,12 @@ def create_frigobar(
         target_directory,
         run_template,
     )
+    version, uv_version_source = _local_uv_version(uv_version) or (
+        _latest_uv_version(),
+        "latest release",
+    )
+    uv_sha256 = _fetch_uv_sha256(version)
+
     # Plan before creating the target so it never copies itself, even inside the app.
     directory = os.path.dirname(plan.bat_file)
     app_dir = os.path.join(directory, plan.run_directory)
@@ -365,9 +448,20 @@ def create_frigobar(
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         shutil.copy2(os.path.join(plan.source_directory, rel_path), destination)
 
+    uv_verify = ""
+    if uv_sha256:
+        uv_verify = (
+            f"if ((Get-FileHash 'runtime\\uv.zip' -Algorithm SHA256).Hash -ne '{uv_sha256}') "
+            "{ Remove-Item 'runtime\\uv.zip'; "
+            "Write-Host 'Checksum mismatch: the downloaded uv is not the expected one.'; "
+            "exit 1 }; "
+        )
     with open(plan.bat_file, "w") as f:
         f.write(
             BATCH_TEMPLATE.format(
+                uv_version=version,
+                uv_url=_uv_archive_url(version),
+                uv_verify=uv_verify,
                 env_vars=env_vars_lines,
                 run_directory=plan.run_directory,
                 run_args=plan.run_args,
@@ -378,6 +472,9 @@ def create_frigobar(
         bat_file=plan.bat_file,
         run_directory=plan.run_directory,
         run_args=plan.run_args,
+        uv_version=version,
+        uv_version_source=uv_version_source,
+        uv_sha256=uv_sha256,
         source_directory=plan.source_directory,
         file_count=len(plan.files),
         total_size=plan.total_size,
