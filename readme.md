@@ -1,21 +1,34 @@
 # Frigobar 
-Distribute Python scripts to Windows machines without freezing them.
+Distribute Python apps to Windows machines.
 
 ## Basic usage
+If you have [uv](https://github.com/astral-sh/uv), you can try Frigobar without installation:
+```bash
+uvx frigobar my_app.py
 ```
-frigobar my_script.py
+
+This will create a `frigobar` folder, with a `my_app.bat` file in it. Send that folder to *any* Windows machine and open `my_app.bat` to run your app.
+
+You can also install it:
+```bash
+pip install frigobar
+frigobar my_app.py
 ```
-This will create a `frigobar` folder, with a `my_script.bat` file in it. Run it to run your app.
 
-## Advanced usage
-Frigobar supports two modes of dependency management:
+## How it works
+When building a distribution, frigobar copies your app to the `frigobar/app` folder.
 
-### Modern dependencies (Recommended)
-In this mode, you declare your dependencies either in a `pyproject.toml` file in the same directory as your script, or using [inline script metadata](https://packaging.python.org/en/latest/specifications/inline-script-metadata/) (PEP 723) directly in your script file.
+When a user opens the launcher (`my_app.bat` in the example above) for the first time, the distribution:
 
-Frigobar will automatically detect `pyproject.toml` or inline metadata and configure the distribution to use `uv` for dependency resolution and Python version management.
+1. Downloads a self-contained version of [uv](https://github.com/astral-sh/uv), a Python package manager.
+2. Runs `uv run my_app.py`.
+3. uv then downloads Python and all the necessary dependencies.
 
-**Example with inline metadata:**
+## Declaring dependencies
+Declare your dependencies in a [`pyproject.toml`](https://docs.astral.sh/uv/pip/dependencies/#using-pyprojecttoml) file. It will be automatically included in the distribution (see [What is copied](#what-is-copied)).
+
+Alternatively, you can declare your dependencies with [inline script metadata](https://packaging.python.org/en/latest/specifications/inline-script-metadata/) (PEP 723), for example:
+
 ```python
 # /// script
 # requires-python = ">=3.12"
@@ -28,110 +41,83 @@ import requests
 import pandas
 ```
 
-**Usage:**
-```bash
-frigobar my_script.py
-```
+If you still use the classic `requirements.txt`, you can use uv to migrate your dependencies to the modern stack supported by Frigobar, by either creating a uv project or adding them inline.
 
-**Using a custom pyproject.toml path:**
-```bash
-frigobar my_script.py -t /path/to/custom/pyproject.toml
-```
-
-### Classical dependencies
-In this mode, you provide a standard `requirements.txt` file. You can also optionally specify the Python version to be used.
-
-**Usage:**
-```bash
-frigobar my_script.py -r requirements.txt
-```
-
-Or specifying a Python version:
-```bash
-frigobar my_script.py -r requirements.txt -p 3.12.0
-```
-
-### Environment Variables
-You can set environment variables that will be available when the script runs:
+**Project** (creates a `pyproject.toml`)
 
 ```bash
-frigobar my_script.py --env-var MY_VAR=value --env-var ANOTHER_VAR=123
+uv init --bare
+uv add -r requirements.txt
+frigobar my_app.py
 ```
 
-These environment variables will be set in the generated batch file and will be available to your Python script when it runs.
-
-### Copying Directories
-By default, Frigobar only copies the script file to the distribution. However, you can copy the entire directory containing the script or a specific directory.
-
-**Copy the script's directory:**
-```bash
-frigobar my_script.py --copy-directory
-```
-
-**Copy a specific directory (the script must be inside it):**
-```bash
-frigobar --include-directory /path/to/directory my_script.py
-```
-
-Both options respect `.gitignore` patterns if a `.gitignore` file is present in the source directory.
-
-### Custom run template
-By default, the generated batch file will run `uv run my_script.py`. For more complex scenarios, you can specify a custom template for the `uv run` command in the generated batch file with the `--run-template` option. Use `{script}` as a placeholder for the script path. The template will be used as the argument to `uv run`.
-
-For example, if your script use Gunicorn:
-```bash
-frigobar my_script.py --run-template "gunicorn --chdir script/src my_app.main:app --workers 4"
-```
-will generate a batch file that runs `uv run gunicorn --chdir script/src my_app.main:app --workers 4`, instead of the default `uv run "script\my_script.py"`.
-
-Or for a Streamlit app:
+**Inline**
 
 ```bash
-frigobar my_script.py --run-template "streamlit run {script} --server.port 8501"
+uv add --script my_app.py -r requirements.txt
+frigobar my_app.py
 ```
 
-will generate a batch file that runs`uv run streamlit run "script\my_script.py" --server.port 8501`.
+## What is copied
+**If there is a `pyproject.toml`** in the main script's directory or in one of its parents, the directory containing it will be considered the app root and all files in there will be copied to the distribution, except the files ignored by `.gitignore`.
 
-Note: The template is applied after `uv run`, so it cannot replace the `uv run` part itself.
+**Otherwise**, only the main script file is copied and you must use inline script metadata to declare its dependencies.
 
+In any case, you can force file inclusions and exclusions with `--include` and `--exclude`.
 
-## Installation
+## uv version
+The distribution always gets a fixed uv version, chosen when it is created, using the following logic:
+
+1. The version explicitly given with `--uv-version`, for example `frigobar my_app.py --uv-version 0.11.28`
+2. If no `--uv-version` is given, the version of the `uv` installed on the machine that runs Frigobar.
+3. If there is no `uv` installed, the latest `uv` release at the time the distribution is created.
+
+## Environment variables
+Use `-e`/`--env-var` to set environment variables in the launcher:
+```bash
+frigobar my_app.py -e MY_VAR=value -e ANOTHER_VAR=123
 ```
-pip install frigobar
-```
+Values are literal (`%USERPROFILE%` is not expanded) and are stored as plain text in the launcher, so don't use it for secrets.
+
+## Custom `uv run` arguments
+Anything beyond the defaults can be done with `--uv-run`, which sets the arguments of `uv run` in the launcher. Use `{script}` as a placeholder for the main script path. Paths are relative to the project directory, just like when you run `uv run` in your project.
+
+`uv run` is highly configurable. Refer to its [documentation](https://docs.astral.sh/uv/reference/cli/#uv-run) to find the best approach for your app. Here are some common scenarios:
+
+| Scenario | Command |
+|---|---|
+| Use a specific Python version | `frigobar my_app.py --uv-run "--python 3.12 {script}"` |
+| Get the newest versions of the dependencies on every run | `frigobar my_app.py --uv-run "--upgrade {script}"`
+| Run a Streamlit app | `frigobar my_app.py --uv-run "streamlit run {script} --server.port 8501"` |
+| Run a Gunicorn app | `frigobar my_app.py --uv-run "gunicorn --chdir src my_app.main:app --workers 4"` |
 
 ## Options
 ```
 > frigobar --help
-usage: cli.py [-h] [-t PYPROJECT_FILE] [-r REQUIREMENTS_FILE] [-p PYTHON_VERSION] [--copy-directory] [--include-directory INCLUDE_DIRECTORY] [-e ENV_VAR] script-path [target-directory]
+usage: frigobar [-h] [--dry-run] [--prefetch] [--include PATTERN] [--exclude PATTERN] [--uv-run ARGS] [--uv-version X.Y.Z] [-e KEY=VALUE] script-path [target-directory]
 
-Distribute Python scripts to Windows machines without freezing them. The folder of the resulting distribution can be copied to any Windows machine. Users should run "<script_name>.bat" to run the script. All the dependencies, including Python, will be downloaded and installed on the first run.
+Distribute Python apps to Windows machines. Copy the contents of the directory of the closest pyproject.toml from script-path to target-directory, respecting .gitignore. Without a pyproject.toml, copy script-path alone. The resulting target-directory can be copied to any Windows machine. Users should run "<script_name>.bat" to run the app. All the dependencies (declared in the pyproject.toml or inline in script-path), including Python, will be downloaded and installed on the first run by default.
 
 positional arguments:
-  script-path           Path to the script to distribute.
-  target-directory      Folder where the distribution will be put. Defaults to 'frigobar'.
+  script-path           Path to the main script of the app. Example: frigobar my_app.py
+  target-directory      Folder where the distribution will be put. Defaults to 'frigobar'. Example: frigobar my_app.py dist
 
 options:
-  -h, --help            show this help message and exit
-  -t PYPROJECT_FILE, --pyproject-file PYPROJECT_FILE
-                        Path to a pyproject.toml file that contains the dependencies of the script. If not provided, the tool will look for a pyproject.toml file in the script's directory. Cannot be used together with --requirements-file.
-  -r REQUIREMENTS_FILE, --requirements-file REQUIREMENTS_FILE
-                        Path to a classical requirements file (usually called requirements.txt) that lists the dependencies of the script. If not provided, dependencies must be declared in a pyproject.toml file or inline.
-  -p PYTHON_VERSION, --python-version PYTHON_VERSION, --python PYTHON_VERSION
-                        Python version, in X.Y.Z format, that the distribution should use. Only works when --requirements-file is specified. If not provided, the latest Python supported by the final user's system will be used.
-  --copy-directory      Copy the contents of the script directory to the distribution. Respects .gitignore if present. Cannot be used together with --include-directory.
-  --include-directory INCLUDE_DIRECTORY
-                        Copy the specified directory to the distribution. The script must be located inside this directory. Respects .gitignore if present. Cannot be used together with --copy-directory.
-  -e ENV_VAR, --env-var ENV_VAR
-                        Set environment variables in the generated batch file. Format: KEY=VALUE. Can be used multiple times to set multiple variables. Example: --env-var MY_VAR=value --env-var ANOTHER_VAR=123
-  --run-template RUN_TEMPLATE
-                        Custom template for the run command in the batch file. Use {script} as a placeholder for the script path. If not provided, defaults to 'uv run {script}'. Example: --run-template 'python {script}'
+  -h, --help            Show this help message and exit.
+  --dry-run             Preview files and the 'uv run' command without writing the distribution or using the network.
+  --prefetch            Download uv, managed Python and dependencies to the distribution, making it faster on the first run, but larger.
+  --include PATTERN     Add files matching a .gitignore-style pattern relative to the app root, even if ignored by Git. Without a project, patterns are relative to the script's directory. Use '/' as the path separator. Repeat for multiple patterns. --exclude takes precedence over --include.
+  --exclude PATTERN     Skip files matching a .gitignore-style pattern relative to the app root. Repeat for multiple patterns. The main script cannot be excluded. --exclude takes precedence over --include.
+  --uv-run ARGS         Arguments passed to 'uv run' in the launcher. Use {script} as a placeholder for the main script path. Defaults to '{script}'. Quote the complete argument string. Example: --uv-run "--locked streamlit run {script} --server.port 8501"
+  --uv-version X.Y.Z    Version of uv that the distribution downloads and uses. Defaults to the version of the uv installed on this machine or, without one, to the latest uv release.
+  -e, --env-var KEY=VALUE
+                        Set an environment variable near the start of the launcher, before uv is downloaded if needed, so it applies to the bootstrap, uv, and the app. Can be used multiple times. Values are stored as plain text in the launcher, so don't use it for secrets. Example: -e MY_VAR=value -e ANOTHER_VAR=123
 ```
 
 ## Rationale
 A common technique to distribute Python apps is to "freeze" them using tools like [PyInstaller](https://pyinstaller.org/) or [cx_Freeze](https://cx-freeze.readthedocs.io/). These freezers create a standalone executable that contains your app and all its dependencies. This is a workable solution, but it has two main drawbacks:
 
-1. The resulting frozen app is often huge. It's not uncommon to see a simple app taking MBs of space.
-2. Because dependence resolution is hard, the frozen app may contain more or less dependencies than it needs. Less dependencies lead to dread "working-app-that-stop-working-when-you-freeze-it" situations. Unnecessary dependencies lead to bloated apps.
+1. The resulting frozen app is often huge. It's not uncommon to see a simple app taking up several megabytes.
+2. Because dependency resolution is hard, the frozen app may contain more or less dependencies than it needs. Fewer dependencies lead to the dreaded "working-app-that-stop-working-when-you-freeze-it" situations. Unnecessary dependencies lead to bloated apps.
 
-Frigobar avoids those problems by postponing the download of the Python interpreter and all the app's dependencies to the first time the user runs the app, making the app the smallest it can be. Under the hood, Frigobar uses [uv](https://github.com/astral-sh/uv), an extremely fast Python package installer and resolver. This ensures a robust and reproducible environment setup, supporting both modern (pyproject.toml, inline metadata) and classical (requirements.txt) dependency definitions.
+Frigobar avoids those problems by postponing the download of the Python interpreter and all the dependencies to the first time the user runs the app, making the app the smallest it can be. Under the hood, Frigobar uses uv, an extremely fast Python package installer and resolver. This ensures a robust and reproducible environment setup.
