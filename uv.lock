@@ -13,7 +13,7 @@ wheels = [
 
 [[package]]
 name = "frigobar"
-version = "14"
+version = "15"
 source = { editable = "." }
 dependencies = [
     { name = "pathspec" },
