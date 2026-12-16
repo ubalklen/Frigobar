@@ -1,6 +1,8 @@
 import glob
 import os
+import re
 import shutil
+import tomllib
 import warnings
 from subprocess import CalledProcessError, Popen, run
 from typing import NamedTuple
@@ -41,28 +43,48 @@ pause
 """
 
 
+def _git_ls_files(directory, *options):
+    result = run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "-z", *options],
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return [os.path.normpath(f) for f in result.stdout.split("\0") if f]
+
+
 def _get_git_non_ignored_files(directory):
+    """Return the files under directory that git doesn't ignore, tracked or not.
+
+    Files of nested repositories, such as submodules, are included. Returns None if directory
+    is not in a git repository or git is unavailable.
+    """
     try:
-        result = run(
-            [
-                "git",
-                "-c",
-                "core.quotepath=false",
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=True,
-        )
-        return {os.path.normpath(f) for f in result.stdout.strip("\0").split("\0") if f}
+        entries = _git_ls_files(directory, "--cached", "--others", "--exclude-standard")
     except (CalledProcessError, FileNotFoundError, OSError):
         return None
+
+    files = set()
+    for entry in entries:
+        full_path = os.path.join(directory, entry)
+        if not os.path.isdir(full_path):
+            files.add(entry)
+            continue
+        # git lists a nested repository (e.g. a submodule) as a single entry
+        nested_files = None
+        if os.path.exists(os.path.join(full_path, ".git")):
+            nested_files = _get_git_non_ignored_files(full_path)
+        if nested_files is None:
+            warnings.warn(
+                f"The git submodule {full_path} is not initialized, so its files will not be "
+                "copied. Run 'git submodule update --init' to fix it.",
+                stacklevel=2,
+            )
+            continue
+        files.update(os.path.join(entry, f) for f in nested_files)
+    return files
 
 
 def _load_gitignore_spec(directory):
@@ -115,6 +137,34 @@ def format_size(size):
 
 
 
+# Regex from the inline script metadata specification (PEP 723)
+INLINE_METADATA_REGEX = re.compile(
+    r"(?m)^# /// (?P<type>[a-zA-Z0-9-]+)$\s(?P<content>(^#(| .*)$\s)+)^# ///$"
+)
+
+
+def _has_inline_metadata(script_path):
+    with open(script_path, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+    return any(m.group("type") == "script" for m in INLINE_METADATA_REGEX.finditer(content))
+
+
+def _lockfile_is_current(project_dir):
+    """Return True/False if `uv lock --check` passes/fails, or None if uv is unavailable."""
+    uv = shutil.which("uv")
+    if uv is None:
+        return None
+    result = run(
+        [uv, "lock", "--check", "--project", project_dir],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return result.returncode == 0
+
+
 def _find_pyproject(start_dir):
     """Find the closest pyproject.toml, walking up the directory tree like uv does."""
     directory = start_dir
@@ -126,6 +176,58 @@ def _find_pyproject(start_dir):
         if parent == directory:
             return None
         directory = parent
+
+
+def _find_workspace_lockfile(project_dir):
+    """Return the uv.lock of a parent uv workspace that has project_dir as a member, if any."""
+
+    def matches(root, patterns):
+        return any(
+            os.path.normcase(os.path.normpath(match)) == target
+            for pattern in patterns
+            for match in glob.glob(os.path.join(root, pattern))
+        )
+
+    target = os.path.normcase(os.path.normpath(project_dir))
+    directory = os.path.dirname(project_dir)
+    while True:
+        pyproject = os.path.join(directory, "pyproject.toml")
+        if os.path.isfile(pyproject):
+            try:
+                with open(pyproject, "rb") as f:
+                    data = tomllib.load(f)
+            except (OSError, tomllib.TOMLDecodeError):
+                data = {}
+            workspace = data.get("tool", {}).get("uv", {}).get("workspace")
+            if (
+                isinstance(workspace, dict)
+                and matches(directory, workspace.get("members", []))
+                and not matches(directory, workspace.get("exclude", []))
+            ):
+                lockfile = os.path.join(directory, "uv.lock")
+                return lockfile if os.path.isfile(lockfile) else None
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return None
+        directory = parent
+
+
+def _check_lockfile(project_dir):
+    if os.path.isfile(os.path.join(project_dir, "uv.lock")):
+        if _lockfile_is_current(project_dir) is False:
+            warnings.warn(
+                f"uv.lock is out of date with pyproject.toml in {project_dir}, so dependencies "
+                "will be resolved again on the end user's machine. Run 'uv lock' to fix it.",
+                stacklevel=3,
+            )
+        return
+    workspace_lock = _find_workspace_lockfile(project_dir)
+    if workspace_lock:
+        warnings.warn(
+            f"{workspace_lock} belongs to the uv workspace of this project and will not be "
+            "shipped. Dependencies will be resolved on the end user's machine.",
+            stacklevel=3,
+        )
 
 
 class Frigobar(NamedTuple):
@@ -191,6 +293,30 @@ def _plan_distribution(
             f"The main script {rel_script_path} is ignored by .gitignore, so it would not "
             "be copied to the distribution."
         )
+
+    has_inline_metadata = False
+    if pyproject_path and not run_template:
+        has_inline_metadata = _has_inline_metadata(script_path)
+    # uv ignores the project when running a script with inline metadata directly
+    if pyproject_path and (run_template or not has_inline_metadata):
+        included = {os.path.normcase(f) for f in files}
+        if "pyproject.toml" not in included:
+            message = "pyproject.toml is ignored and will not be copied to the distribution."
+            if not run_template:
+                raise ValueError(
+                    f"{message} Add inline script metadata to the script."
+                )
+            warnings.warn(f"{message} This can change how uv resolves dependencies.", stacklevel=3)
+        else:
+            lockfile = os.path.join(source_directory, "uv.lock")
+            if "uv.lock" not in included and os.path.isfile(lockfile):
+                warnings.warn(
+                    "uv.lock is ignored and will not be copied to the distribution. "
+                    "Dependencies will be resolved on the end user's machine.",
+                    stacklevel=3,
+                )
+            else:
+                _check_lockfile(source_directory)
 
     planned_files = tuple(sorted(files))
     total_size = sum(os.path.getsize(os.path.join(source_directory, f)) for f in planned_files)

@@ -1,5 +1,7 @@
 import os
 import shutil
+import subprocess
+import warnings
 from os import path
 from unittest.mock import MagicMock, patch
 
@@ -147,6 +149,85 @@ def test_ignored_main_script_raises(tmp_path):
     assert not target.exists()
 
 
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "no-git",
+        pytest.param("git", marks=pytest.mark.skipif(not shutil.which("git"), reason="no git")),
+        pytest.param(
+            "tracked", marks=pytest.mark.skipif(not shutil.which("git"), reason="no git")
+        ),
+    ],
+)
+def test_project_metadata_follows_gitignore(tmp_path, monkeypatch, mode):
+    source_dir, src = _make_project(tmp_path, PYPROJECT)
+    (source_dir / "uv.lock").write_text("lock")
+    (source_dir / ".python-version").write_text("3.12")
+    (source_dir / ".gitignore").write_text("uv.lock\n.python-version\n")
+    target = tmp_path / "dist"
+    if mode == "no-git":
+        monkeypatch.setattr(frigobar, "_get_git_non_ignored_files", lambda _: None)
+    else:
+        _git("init", "-q", cwd=source_dir)
+    if mode == "tracked":
+        with (source_dir / ".gitignore").open("a") as ignore:
+            ignore.write("pyproject.toml\n")
+        _git("add", "-f", "pyproject.toml", "uv.lock", ".python-version", cwd=source_dir)
+
+    with (
+        patch("frigobar.frigobar._lockfile_is_current", return_value=True) as check,
+        warnings.catch_warnings(record=True) as emitted,
+    ):
+        warnings.simplefilter("always")
+        frigobar.create_frigobar(str(src / "main.py"), str(target))
+
+    tracked = mode == "tracked"
+    assert (target / "app" / "pyproject.toml").is_file()
+    assert (target / "app" / "uv.lock").exists() == tracked
+    assert (target / "app" / ".python-version").exists() == tracked
+    if tracked:
+        check.assert_called_once_with(str(source_dir))
+        assert not emitted
+    else:
+        check.assert_not_called()
+        assert len(emitted) == 1
+        assert "uv.lock is ignored" in str(emitted[0].message)
+        assert "Dependencies will be resolved" in str(emitted[0].message)
+
+
+@pytest.mark.parametrize("mode", ["default", "inline", "custom"])
+def test_ignored_pyproject_keeps_the_project_root(tmp_path, mode):
+    source, src = _make_project(tmp_path, PYPROJECT)
+    (source / ".gitignore").write_text("/pyproject.toml\n")
+    script = src / "main.py"
+    if mode == "inline":
+        script.write_text("# /// script\n# dependencies = []\n# ///\nprint('hello')\n")
+    run_template = "--no-project {script}" if mode == "custom" else None
+    target = tmp_path / "dist"
+
+    with patch("frigobar.frigobar._get_git_non_ignored_files", return_value=None):
+        if mode == "default":
+            with pytest.raises(
+                ValueError, match=r"pyproject\.toml is ignored.*inline script metadata"
+            ):
+                frigobar.create_frigobar(str(script), str(target))
+            assert not target.exists()
+            return
+
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always")
+            result = frigobar.create_frigobar(str(script), str(target), run_template=run_template)
+
+    assert result.source_directory == str(source)
+    assert not (target / "app" / "pyproject.toml").exists()
+    assert (target / "app" / "src" / "main.py").is_file()
+    if mode == "custom":
+        assert len(emitted) == 1
+        assert all("pyproject.toml is ignored" in str(w.message) for w in emitted)
+    else:
+        assert not emitted
+
+
 def test_large_app_warns(tmp_path):
     source_dir = tmp_path / "project"
     source_dir.mkdir()
@@ -252,6 +333,62 @@ def test_create_frigobar_falls_back_to_pathspec_when_no_git(tmp_path):
     assert not (target / "app" / "build").exists()
 
 
+def _git(*args, cwd):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_git_submodule_files_are_copied(tmp_path):
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "lib.py").write_text("")
+    (library / ".gitignore").write_text("*.log\n")
+    (library / "debug.log").write_text("")
+    _git("init", "-q", cwd=library)
+    _git("add", ".", cwd=library)
+    _git("commit", "-qm", "library", cwd=library)
+
+    source_dir = _make_flat_project(tmp_path)
+    _git("init", "-q", cwd=source_dir)
+    _git(
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(library),
+        "vendor",
+        cwd=source_dir,
+    )
+    target = tmp_path / "dist"
+
+    frigobar.create_frigobar(
+        script_path=str(source_dir / "script.py"), target_directory=str(target)
+    )
+
+    assert (target / "app" / "vendor" / "lib.py").exists()
+    assert not (target / "app" / "vendor" / "debug.log").exists()
+    assert not (target / "app" / "vendor" / ".git").exists()
+
+
+def test_uninitialized_git_submodule_warns(tmp_path):
+    (tmp_path / "vendor").mkdir()
+    (tmp_path / "script.py").write_text("")
+
+    with (
+        patch("frigobar.frigobar._git_ls_files", return_value=["script.py", "vendor"]),
+        pytest.warns(UserWarning, match="submodule .*vendor is not initialized"),
+    ):
+        files = frigobar._get_git_non_ignored_files(str(tmp_path))
+
+    assert files == {"script.py"}
+
+
 def test_get_git_non_ignored_files_handles_non_ascii_names():
     mock_result = MagicMock()
     mock_result.stdout = "tracked.py\0Notificação.docx\0résumé.txt\0"
@@ -329,10 +466,77 @@ def test_uv_lock_and_python_version_are_shipped(tmp_path):
     (src_dir / ".python-version").write_text("3.12")
     target = tmp_path / "dist"
 
-    frigobar.create_frigobar(script_path=str(src_dir / "main.py"), target_directory=str(target))
+    with patch("frigobar.frigobar._lockfile_is_current", return_value=True) as check:
+        frigobar.create_frigobar(
+            script_path=str(src_dir / "main.py"), target_directory=str(target)
+        )
+
+    check.assert_called_once_with(str(src_dir))
     assert (target / "app" / "uv.lock").read_text() == "lock"
     assert (target / "app" / ".python-version").read_text() == "3.12"
     assert '%UV_CMD% run "main.py"' in _read_bat(target)
+
+
+def test_outdated_uv_lock_warns_and_is_still_shipped(tmp_path):
+    source_dir, src_dir = _make_project(tmp_path, '[project]\nname = "p"\nversion = "1"\n')
+    (source_dir / "uv.lock").write_text("lock")
+    target = tmp_path / "dist"
+
+    with (
+        patch("frigobar.frigobar._lockfile_is_current", return_value=False),
+        pytest.warns(UserWarning, match="uv.lock is out of date"),
+    ):
+        frigobar.create_frigobar(
+            script_path=str(src_dir / "main.py"), target_directory=str(target)
+        )
+
+    assert (target / "app" / "uv.lock").exists()
+
+
+def test_workspace_lockfile_in_parent_warns(tmp_path):
+    source_dir, src_dir = _make_project(tmp_path, "[tool.uv.workspace]\nmembers = ['src']\n")
+    (source_dir / "uv.lock").write_text("lock")
+    (src_dir / "pyproject.toml").write_text('[project]\nname = "p"\nversion = "1"\n')
+    target = tmp_path / "dist"
+
+    with pytest.warns(UserWarning, match="will not be shipped"):
+        frigobar.create_frigobar(
+            script_path=str(src_dir / "main.py"), target_directory=str(target)
+        )
+
+    assert not (target / "app" / "uv.lock").exists()
+
+
+def test_lockfile_of_unrelated_parent_project_does_not_warn(tmp_path):
+    source_dir, src_dir = _make_project(tmp_path, '[project]\nname = "outer"\nversion = "1"\n')
+    (source_dir / "uv.lock").write_text("lock")
+    (src_dir / "pyproject.toml").write_text('[project]\nname = "p"\nversion = "1"\n')
+    target = tmp_path / "dist"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        frigobar.create_frigobar(
+            script_path=str(src_dir / "main.py"), target_directory=str(target)
+        )
+
+
+def test_inline_metadata_script_in_project(tmp_path):
+    """The project is shipped, but its lockfile isn't checked: uv uses the inline metadata"""
+    source_dir, src_dir = _make_project(tmp_path, PYPROJECT)
+    (source_dir / "uv.lock").write_text("lock")
+    (src_dir / "main.py").write_text(
+        '# /// script\n# dependencies = ["requests"]\n# ///\nimport requests\n'
+    )
+    target = tmp_path / "dist"
+
+    with patch("frigobar.frigobar._lockfile_is_current") as check:
+        frigobar.create_frigobar(
+            script_path=str(src_dir / "main.py"), target_directory=str(target)
+        )
+
+    check.assert_not_called()
+    assert (target / "app" / "pyproject.toml").exists()
+    assert '%UV_CMD% run "src\\main.py"' in _read_bat(target)
 
 
 def test_cli_prints_summary(tmp_path, capsys):
