@@ -21,13 +21,16 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.13"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v3
 
       - name: Build sdist and wheel
-        run: uv build
+        run: uv build --no-config --default-index https://pypi.org/simple
+
+      - name: Verify the published source archive
+        run: python .github/check-sdist.py dist
 
       - name: Publish to PyPI (Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
