@@ -69,6 +69,14 @@ def main():
         ),
     )
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Preview files and the 'uv run' command without writing the distribution or "
+            "using the network."
+        ),
+    )
+    parser.add_argument(
         "--uv-run",
         dest="run_template",
         default=None,
@@ -124,8 +132,30 @@ def main():
 
     warnings.formatwarning = _format_warning
     try:
+        options = (args.script_path, args.target_directory, args.run_template, args.uv_version)
+        if args.dry_run:
+            plan, uv_pin = frigobar.preview_frigobar(
+                *options,
+                env_vars=env_vars,
+            )
+            run_directory = os.path.join(os.path.dirname(plan.bat_file), plan.run_directory)
+            print(f"Dry run: would create {plan.bat_file}")
+            print(
+                f"Would copy {len(plan.files)} files ({frigobar.format_size(plan.total_size)}) "
+                f"from {plan.source_directory} to {run_directory}:"
+            )
+            for file in plan.files:
+                print(f"  {file}")
+            print(f"Would run 'uv run {plan.run_args}' from {run_directory}")
+            if uv_pin is None:
+                print("Would use the latest uv release (resolved when creating the distribution).")
+            else:
+                version, source = uv_pin
+                print(f"Would use uv {version} (from {source}).")
+            print("The uv release, checksum and lockfile are not verified in a dry run.")
+            return
         result = frigobar.create_frigobar(
-            args.script_path, args.target_directory, args.run_template, args.uv_version,
+            *options,
             env_vars=env_vars,
         )
     except Exception as e:

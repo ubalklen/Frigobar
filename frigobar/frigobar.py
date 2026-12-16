@@ -341,6 +341,8 @@ def _plan_distribution(
     script_path: str,
     target_directory: str,
     run_template: str | None,
+    *,
+    check_lockfile: bool,
 ) -> _DistributionPlan:
     script_path = os.path.abspath(script_path)
     if not os.path.isfile(script_path):
@@ -391,7 +393,7 @@ def _plan_distribution(
                     "Dependencies will be resolved on the end user's machine.",
                     stacklevel=3,
                 )
-            else:
+            elif check_lockfile:
                 _check_lockfile(source_directory)
 
     planned_files = tuple(sorted(files))
@@ -420,6 +422,24 @@ def _plan_distribution(
     )
 
 
+def preview_frigobar(
+    script_path: str,
+    target_directory: str = "frigobar",
+    run_template: str | None = None,
+    uv_version: str | None = None,
+    env_vars: dict[str, str] | None = None,
+) -> tuple[_DistributionPlan, tuple[str, str] | None]:
+    """Plan the distribution without writing files or contacting GitHub."""
+    _format_env_vars(env_vars)
+    plan = _plan_distribution(
+        script_path,
+        target_directory,
+        run_template,
+        check_lockfile=False,
+    )
+    return plan, _local_uv_version(uv_version)
+
+
 def create_frigobar(
     script_path: str,
     target_directory: str = "frigobar",
@@ -432,6 +452,7 @@ def create_frigobar(
         script_path,
         target_directory,
         run_template,
+        check_lockfile=True,
     )
     version, uv_version_source = _local_uv_version(uv_version) or (
         _latest_uv_version(),

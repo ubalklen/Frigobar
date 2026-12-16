@@ -224,23 +224,26 @@ def test_ignored_pyproject_keeps_the_project_root(tmp_path, mode, no_network):
 
     with patch("frigobar.frigobar._get_git_non_ignored_files", return_value=None):
         if mode == "default":
-            with pytest.raises(
-                ValueError, match=r"pyproject\.toml is ignored.*inline script metadata"
-            ):
-                frigobar.create_frigobar(str(script), str(target))
+            for package in (frigobar.preview_frigobar, frigobar.create_frigobar):
+                with pytest.raises(
+                    ValueError, match=r"pyproject\.toml is ignored.*inline script metadata"
+                ):
+                    package(str(script), str(target))
             assert not target.exists()
             no_network.assert_not_called()
             return
 
         with warnings.catch_warnings(record=True) as emitted:
             warnings.simplefilter("always")
+            plan, _ = frigobar.preview_frigobar(str(script), str(target), run_template=run_template)
             result = frigobar.create_frigobar(str(script), str(target), run_template=run_template)
 
-    assert result.source_directory == str(source)
+    assert result.source_directory == plan.source_directory == str(source)
+    assert "pyproject.toml" not in plan.files
     assert not (target / "app" / "pyproject.toml").exists()
     assert (target / "app" / "src" / "main.py").is_file()
     if mode == "custom":
-        assert len(emitted) == 1
+        assert len(emitted) == 2
         assert all("pyproject.toml is ignored" in str(w.message) for w in emitted)
     else:
         assert not emitted
@@ -626,6 +629,93 @@ def test_cli_prints_summary(tmp_path, capsys):
     assert "It contains 2 files (" in out
     assert f"copied from {source_dir}" in out
     assert "It runs 'uv run \"script.py\"'" in out
+
+
+def test_cli_dry_run_previews_the_files_and_command_from_a_real_build(tmp_path, capsys, no_network):
+    source, src = _make_project(tmp_path, PYPROJECT)
+    (source / ".gitignore").write_text("ignored.txt\nuv.lock\n.python-version\n")
+    (source / "ignored.txt").write_text("not shipped")
+    (source / "uv.lock").write_text("lock")
+    (source / ".python-version").write_text("3.12")
+    script = str(src / "main.py")
+    target = source / "dist"
+    run_template = "--python 3.12 {script}"
+    with (
+        patch("frigobar.frigobar._get_git_non_ignored_files", return_value=None),
+        patch("frigobar.frigobar._lockfile_is_current", return_value=True) as check_lockfile,
+    ):
+        with (
+            patch(
+                "sys.argv", ["frigobar", script, str(target), "--dry-run", "--uv-run", run_template]
+            ),
+            pytest.warns(UserWarning, match=r"uv\.lock is ignored"),
+        ):
+            cli.main()
+        assert not target.exists()
+        no_network.assert_not_called()
+        with pytest.warns(UserWarning, match=r"uv\.lock is ignored"):
+            frigobar.create_frigobar(script, str(target), run_template=run_template)
+        check_lockfile.assert_not_called()
+
+    out = capsys.readouterr().out
+    app = target / "app"
+    app_files = [f for f in app.rglob("*") if f.is_file()]
+    copied = sorted(str(f.relative_to(app)) for f in app_files)
+    assert [line[2:] for line in out.splitlines() if line.startswith("  ")] == copied
+    assert "ignored.txt" not in copied
+    assert "uv.lock" not in copied
+    assert ".python-version" not in copied
+    total_bytes = sum(f.stat().st_size for f in app_files)
+    assert f"Would copy {len(copied)} files ({total_bytes} B) from {source} to {app}:" in out
+    assert f"Dry run: would create {target / 'main.bat'}" in out
+    run_args = f'--python 3.12 "{src.relative_to(source) / "main.py"}"'
+    assert f"Would run 'uv run {run_args}' from {app}" in out
+    assert f'"%~dp0runtime\\uv.exe" run {run_args}' in _read_bat(target)
+    assert "Would use uv 0.11.28 (from your uv installation)." in out
+
+
+@pytest.mark.parametrize(
+    "args, version_message",
+    [
+        ([], "Would use the latest uv release (resolved when creating the distribution)."),
+        (["--uv-version", "0.9.0"], "Would use uv 0.9.0 (from --uv-version)."),
+    ],
+)
+def test_cli_dry_run_reports_the_uv_version_without_network(
+    tmp_path, capsys, monkeypatch, no_network, args, version_message
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "main.py").write_text("print('hello')")
+    with (
+        patch("sys.argv", ["frigobar", "main.py", "--dry-run", *args]),
+        patch("frigobar.frigobar._installed_uv_version", return_value=None),
+        patch("frigobar.frigobar._latest_uv_version") as latest,
+    ):
+        cli.main()
+    latest.assert_not_called()
+    no_network.assert_not_called()
+    assert not (tmp_path / "frigobar").exists()
+    out = capsys.readouterr().out
+    assert version_message in out
+    assert "The uv release, checksum and lockfile are not verified in a dry run." in out
+
+
+def test_cli_dry_run_rejects_a_nonempty_target_without_changing_it(tmp_path, capsys):
+    script = tmp_path / "main.py"
+    script.write_text("print('hello')")
+    target = tmp_path / "dist"
+    target.mkdir()
+    existing = target / "existing.txt"
+    existing.write_text("keep me")
+    with (
+        patch("sys.argv", ["frigobar", str(script), str(target), "--dry-run"]),
+        pytest.raises(SystemExit) as exc,
+    ):
+        cli.main()
+    assert exc.value.code == 1
+    assert "Target directory must be empty" in capsys.readouterr().err
+    assert list(target.iterdir()) == [existing]
+    assert existing.read_text() == "keep me"
 
 
 def test_cli_uv_run_arguments(tmp_path, capsys):
