@@ -77,6 +77,29 @@ def main():
         ),
     )
     parser.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Add files matching a .gitignore-style pattern relative to the app root, even if "
+            "ignored by Git. Without a project, patterns are relative to the script's directory. "
+            "Use '/' as the path separator. Repeat for multiple patterns. "
+            "--exclude takes precedence over --include."
+        ),
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help=(
+            "Skip files matching a .gitignore-style pattern relative to the app root. "
+            "Repeat for multiple patterns. The main script cannot be excluded. "
+            "--exclude takes precedence over --include."
+        ),
+    )
+    parser.add_argument(
         "--uv-run",
         dest="run_template",
         default=None,
@@ -137,6 +160,8 @@ def main():
             plan, uv_pin = frigobar.preview_frigobar(
                 *options,
                 env_vars=env_vars,
+                include=args.include,
+                exclude=args.exclude,
             )
             run_directory = os.path.join(os.path.dirname(plan.bat_file), plan.run_directory)
             print(f"Dry run: would create {plan.bat_file}")
@@ -157,6 +182,8 @@ def main():
         result = frigobar.create_frigobar(
             *options,
             env_vars=env_vars,
+            include=args.include,
+            exclude=args.exclude,
         )
     except Exception as e:
         parser.exit(1, f"Error: {e}\n")

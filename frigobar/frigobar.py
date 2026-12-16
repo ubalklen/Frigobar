@@ -2,8 +2,10 @@ import glob
 import os
 import re
 import shutil
+import stat
 import tomllib
 import warnings
+from collections.abc import Sequence
 from subprocess import CalledProcessError, Popen, run
 from typing import NamedTuple
 from urllib.error import HTTPError, URLError
@@ -131,6 +133,37 @@ def _list_app_files(root):
     return sorted(files)
 
 
+def _compile_copy_patterns(option: str, patterns: Sequence[str]) -> pathspec.GitIgnoreSpec:
+    if isinstance(patterns, str):
+        raise ValueError(f"Pass {option} patterns as a sequence of strings, not a string.")
+    for pattern in patterns:
+        if not pattern.strip() or "\n" in pattern or "\r" in pattern:
+            raise ValueError(f"Invalid --{option} pattern {pattern!r}: expected a nonempty line.")
+        if pattern.startswith("!"):
+            raise ValueError(f"Invalid --{option} pattern {pattern!r}: negation is not supported.")
+    return pathspec.GitIgnoreSpec.from_lines(patterns)
+
+
+def _list_included_files(root: str, spec: pathspec.GitIgnoreSpec) -> set[str]:
+    files: set[str] = set()
+    pending = [""]
+    while pending:
+        with os.scandir(os.path.join(root, pending.pop())) as entries:
+            for entry in entries:
+                if os.path.normcase(entry.name) in ALWAYS_EXCLUDED:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                # Windows junctions can report a directory mode even without following links.
+                if os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                    continue
+                relative_path = os.path.relpath(entry.path, root)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(relative_path)
+                elif stat.S_ISREG(info.st_mode) and spec.match_file(relative_path):
+                    files.add(relative_path)
+    return files
+
+
 def format_size(size):
     for unit in ("B", "KB", "MB"):
         if size < 1024:
@@ -139,6 +172,7 @@ def format_size(size):
     return f"{size:.1f} GB"
 
 
+PROJECT_METADATA_FILES = ("pyproject.toml", "uv.lock", ".python-version")
 
 # Regex from the inline script metadata specification (PEP 723)
 INLINE_METADATA_REGEX = re.compile(
@@ -343,6 +377,8 @@ def _plan_distribution(
     run_template: str | None,
     *,
     check_lockfile: bool,
+    include: Sequence[str],
+    exclude: Sequence[str],
 ) -> _DistributionPlan:
     script_path = os.path.abspath(script_path)
     if not os.path.isfile(script_path):
@@ -365,27 +401,57 @@ def _plan_distribution(
         rel_script_path = os.path.basename(script_path)
         files = {rel_script_path}
 
+    include_spec = _compile_copy_patterns("include", include)
+    exclude_spec = _compile_copy_patterns("exclude", exclude)
+    if include:
+        default_paths = {os.path.normcase(f) for f in files}
+        files.update(
+            f
+            for f in _list_included_files(source_directory, include_spec)
+            if os.path.normcase(f) not in default_paths
+        )
+
     script_key = os.path.normcase(rel_script_path)
     if pyproject_path and not any(os.path.normcase(f) == script_key for f in files):
         raise Exception(
             f"The main script {rel_script_path} is ignored by .gitignore, so it would not "
-            "be copied to the distribution."
+            "be copied to the distribution. Use --include to copy it."
         )
 
+    excluded_metadata: set[str] = set()
+    if exclude:
+        excluded_files = {f for f in files if exclude_spec.match_file(f)}
+        if any(os.path.normcase(f) == script_key for f in excluded_files):
+            raise ValueError(f"--exclude would remove the main script {rel_script_path}.")
+        files.difference_update(excluded_files)
+        excluded_metadata = {os.path.normcase(f) for f in excluded_files}.intersection(
+            PROJECT_METADATA_FILES
+        )
+        if excluded_metadata:
+            warnings.warn(
+                f"--exclude omitted {', '.join(sorted(excluded_metadata))}. "
+                "This can change how uv selects Python or resolves dependencies.",
+                stacklevel=3,
+            )
+
     has_inline_metadata = False
-    if pyproject_path and not run_template:
+    if pyproject_path and "pyproject.toml" not in excluded_metadata and not run_template:
         has_inline_metadata = _has_inline_metadata(script_path)
     # uv ignores the project when running a script with inline metadata directly
-    if pyproject_path and (run_template or not has_inline_metadata):
+    if (
+        pyproject_path
+        and "pyproject.toml" not in excluded_metadata
+        and (run_template or not has_inline_metadata)
+    ):
         included = {os.path.normcase(f) for f in files}
         if "pyproject.toml" not in included:
             message = "pyproject.toml is ignored and will not be copied to the distribution."
             if not run_template:
                 raise ValueError(
-                    f"{message} Add inline script metadata to the script."
+                    f"{message} Use --include or add inline script metadata to the script."
                 )
             warnings.warn(f"{message} This can change how uv resolves dependencies.", stacklevel=3)
-        else:
+        elif "uv.lock" not in excluded_metadata:
             lockfile = os.path.join(source_directory, "uv.lock")
             if "uv.lock" not in included and os.path.isfile(lockfile):
                 warnings.warn(
@@ -402,7 +468,7 @@ def _plan_distribution(
         warnings.warn(
             f"The app has {len(files)} files ({format_size(total_size)}) from "
             f"{source_directory}. If that's more than expected, add the unwanted files to "
-            ".gitignore.",
+            ".gitignore or use --exclude.",
             stacklevel=3,
         )
 
@@ -428,6 +494,9 @@ def preview_frigobar(
     run_template: str | None = None,
     uv_version: str | None = None,
     env_vars: dict[str, str] | None = None,
+    *,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
 ) -> tuple[_DistributionPlan, tuple[str, str] | None]:
     """Plan the distribution without writing files or contacting GitHub."""
     _format_env_vars(env_vars)
@@ -436,6 +505,8 @@ def preview_frigobar(
         target_directory,
         run_template,
         check_lockfile=False,
+        include=include,
+        exclude=exclude,
     )
     return plan, _local_uv_version(uv_version)
 
@@ -446,6 +517,9 @@ def create_frigobar(
     run_template: str | None = None,
     uv_version: str | None = None,
     env_vars: dict[str, str] | None = None,
+    *,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
 ) -> Frigobar:
     env_vars_lines = _format_env_vars(env_vars)
     plan = _plan_distribution(
@@ -453,6 +527,8 @@ def create_frigobar(
         target_directory,
         run_template,
         check_lockfile=True,
+        include=include,
+        exclude=exclude,
     )
     version, uv_version_source = _local_uv_version(uv_version) or (
         _latest_uv_version(),

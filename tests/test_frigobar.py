@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import warnings
@@ -672,6 +673,234 @@ def test_cli_dry_run_previews_the_files_and_command_from_a_real_build(tmp_path, 
     assert f"Would run 'uv run {run_args}' from {app}" in out
     assert f'"%~dp0runtime\\uv.exe" run {run_args}' in _read_bat(target)
     assert "Would use uv 0.11.28 (from your uv installation)." in out
+
+
+@pytest.mark.parametrize(
+    "use_git",
+    [False, pytest.param(True, marks=pytest.mark.skipif(not shutil.which("git"), reason="no git"))],
+)
+def test_cli_exclude_previews_and_copies_the_same_files(tmp_path, monkeypatch, capsys, use_git):
+    source, src = _make_project(tmp_path, PYPROJECT)
+    (source / "tests").mkdir()
+    (source / "tests" / "test_app.py").write_text("not shipped")
+    (src / "tests").mkdir()
+    (src / "tests" / "helper.py").write_text("shipped")
+    (src / "debug.log").write_text("not shipped")
+    (source / "ignored.txt").write_text("not shipped")
+    (source / ".gitignore").write_text("ignored.txt\n")
+    if use_git:
+        _git("init", "-q", cwd=source)
+        _git("add", ".", cwd=source)
+    else:
+        monkeypatch.setattr(frigobar, "_get_git_non_ignored_files", lambda _: None)
+
+    monkeypatch.chdir(src)
+    target = tmp_path / "dist"
+    argv = [
+        "frigobar",
+        "main.py",
+        str(target),
+        "--exclude",
+        "/tests/",
+        "--exclude",
+        "*.log",
+        "--exclude",
+        "missing.txt",
+    ]
+    monkeypatch.setattr("sys.argv", [*argv, "--dry-run"])
+    cli.main()
+    preview = capsys.readouterr().out
+    assert not target.exists()
+
+    monkeypatch.setattr("sys.argv", argv)
+    cli.main()
+    app = target / "app"
+    copied = sorted(str(f.relative_to(app)) for f in app.rglob("*") if f.is_file())
+    assert copied == [
+        ".gitignore",
+        "pyproject.toml",
+        path.join("src", "main.py"),
+        path.join("src", "tests", "helper.py"),
+    ]
+    assert [line[2:] for line in preview.splitlines() if line.startswith("  ")] == copied
+    total_bytes = sum((app / name).stat().st_size for name in copied)
+    assert f"Would copy 4 files ({total_bytes} B)" in preview
+    assert f"It contains 4 files ({total_bytes} B)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "use_git",
+    [False, pytest.param(True, marks=pytest.mark.skipif(not shutil.which("git"), reason="no git"))],
+)
+def test_cli_include_adds_ignored_files_in_preview_and_build(tmp_path, monkeypatch, capsys, use_git):
+    source, src = _make_project(tmp_path, PYPROJECT)
+    (source / ".gitignore").write_text("data/\n*.json\n")
+    (source / "data" / "nested").mkdir(parents=True)
+    (source / "data" / "nested" / "keep.txt").write_text("shipped")
+    (source / "data" / "debug.log").write_text("not shipped")
+    (src / "data").mkdir()
+    (src / "data" / "other.txt").write_text("not shipped")
+    (src / "settings.json").write_text("{}")
+    if use_git:
+        _git("init", "-q", cwd=source)
+    else:
+        monkeypatch.setattr(frigobar, "_get_git_non_ignored_files", lambda _: None)
+
+    monkeypatch.chdir(src)
+    target = tmp_path / "dist"
+    argv = ["frigobar", "main.py", str(target)]
+    includes = ["--include", "/data/", "--include", "*.json", "--include", "/missing/"]
+    excludes = ["--exclude", "*.log"]
+    monkeypatch.setattr("sys.argv", [*argv, *includes, *excludes, "--dry-run"])
+    cli.main()
+    preview = capsys.readouterr().out
+    assert not target.exists()
+
+    monkeypatch.setattr("sys.argv", [*argv, *excludes, *includes])
+    cli.main()
+    app = target / "app"
+    copied = sorted(str(f.relative_to(app)) for f in app.rglob("*") if f.is_file())
+    assert copied == [
+        ".gitignore",
+        path.join("data", "nested", "keep.txt"),
+        "pyproject.toml",
+        path.join("src", "main.py"),
+        path.join("src", "settings.json"),
+    ]
+    assert [line[2:] for line in preview.splitlines() if line.startswith("  ")] == copied
+
+
+def test_include_without_project_adds_only_matching_files(tmp_path):
+    (tmp_path / "main.py").write_text("print('hello')")
+    (tmp_path / "helper.py").write_text("shipped")
+    (tmp_path / "notes.txt").write_text("not shipped")
+    target = tmp_path / "dist"
+
+    result = frigobar.create_frigobar(str(tmp_path / "main.py"), str(target), include=["*.py"])
+
+    assert result.source_directory == str(tmp_path)
+    assert sorted(f.name for f in (target / "app").iterdir()) == ["helper.py", "main.py"]
+
+
+def test_include_can_restore_ignored_script_and_project_metadata(tmp_path, monkeypatch):
+    source, src = _make_project(tmp_path, PYPROJECT)
+    (source / ".gitignore").write_text("/src/\n/pyproject.toml\n/uv.lock\n")
+    (source / "uv.lock").write_text("lock")
+    monkeypatch.setattr(frigobar, "_get_git_non_ignored_files", lambda _: None)
+    script = str(src / "main.py")
+    target = str(tmp_path / "dist")
+    include = ["/src/main.py", "/pyproject.toml", "/uv.lock"]
+    with patch("frigobar.frigobar._lockfile_is_current", return_value=True) as check:
+        result = frigobar.create_frigobar(script, target, include=include)
+
+    check.assert_called_once_with(str(source))
+    assert result.source_directory == str(source)
+    assert (tmp_path / "dist" / "app" / "src" / "main.py").is_file()
+    assert (tmp_path / "dist" / "app" / "pyproject.toml").is_file()
+    assert (tmp_path / "dist" / "app" / "uv.lock").is_file()
+
+    with pytest.raises(ValueError, match="--exclude would remove the main script"):
+        frigobar.preview_frigobar(
+            script, str(tmp_path / "other-dist"), include=include, exclude=["/src/"]
+        )
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "junction"])
+def test_include_skips_git_metadata_and_links_outside_root(tmp_path, link_type):
+    source = tmp_path / "source"
+    source.mkdir()
+    script = source / "main.py"
+    script.write_text("print('hello')")
+    (source / ".git").mkdir()
+    (source / ".git" / "config").write_text("not shipped")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    external_file = outside / "data.txt"
+    external_file.write_text("not shipped")
+    if link_type == "junction":
+        winapi = pytest.importorskip("_winapi")
+        winapi.CreateJunction(str(outside), str(source / "junction"))
+    else:
+        try:
+            (source / "link.txt").symlink_to(external_file)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Creating symbolic links requires Developer Mode or elevated privileges")
+
+    plan, _ = frigobar.preview_frigobar(str(script), str(tmp_path / "dist"), include=["*"])
+
+    assert plan.files == ("main.py",)
+
+
+@pytest.mark.parametrize("pattern, message", [("!data/", "negation"), ("", "nonempty line")])
+def test_preview_rejects_invalid_include_patterns(tmp_path, pattern, message):
+    script = tmp_path / "main.py"
+    script.write_text("print('hello')")
+    with pytest.raises(ValueError, match=rf"Invalid --include pattern .*{message}"):
+        frigobar.preview_frigobar(str(script), str(tmp_path / "dist"), include=[pattern])
+
+
+@pytest.mark.parametrize(
+    "exclude, lock_checked",
+    [("/pyproject.toml", False), ("/uv.lock", False), ("/.python-version", True)],
+)
+def test_excluding_project_metadata_warns_without_changing_root(tmp_path, exclude, lock_checked):
+    source, src = _make_project(tmp_path, PYPROJECT)
+    (source / "uv.lock").write_text("lock")
+    (source / ".python-version").write_text("3.12")
+    target = tmp_path / "dist"
+    excluded = exclude.removeprefix("/")
+    warning = rf"--exclude omitted {re.escape(excluded)}\."
+    with patch("frigobar.frigobar._get_git_non_ignored_files", return_value=None):
+        with pytest.warns(UserWarning, match=warning):
+            plan, _ = frigobar.preview_frigobar(str(src / "main.py"), str(target), exclude=[exclude])
+        with (
+            patch("frigobar.frigobar._lockfile_is_current", return_value=True) as check,
+            pytest.warns(UserWarning, match=warning),
+        ):
+            result = frigobar.create_frigobar(str(src / "main.py"), str(target), exclude=[exclude])
+
+    if lock_checked:
+        check.assert_called_once_with(str(source))
+    else:
+        check.assert_not_called()
+    assert result.source_directory == plan.source_directory == str(source)
+    assert excluded not in plan.files
+    assert not (target / "app" / excluded).exists()
+    assert (target / "app" / "src" / "main.py").is_file()
+
+
+@pytest.mark.parametrize("dry_run", [[], ["--dry-run"]])
+@pytest.mark.parametrize("is_project", [False, True])
+def test_cli_exclude_rejects_main_script(
+    tmp_path, monkeypatch, capsys, no_network, dry_run, is_project
+):
+    target = tmp_path / "dist"
+    if is_project:
+        _, src = _make_project(tmp_path, PYPROJECT)
+        pattern = "/src/"
+    else:
+        src = tmp_path
+        (src / "main.py").write_text("print('hello')")
+        pattern = "*.py"
+    monkeypatch.setattr(
+        "sys.argv", ["frigobar", str(src / "main.py"), str(target), "--exclude", pattern, *dry_run]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1
+    assert "--exclude would remove the main script" in capsys.readouterr().err
+    assert not target.exists()
+    no_network.assert_not_called()
+
+
+@pytest.mark.parametrize("pattern, message", [("!tests/", "negation"), ("", "nonempty line")])
+def test_preview_rejects_invalid_exclude_patterns(tmp_path, pattern, message):
+    source = _make_flat_project(tmp_path)
+    with pytest.raises(ValueError, match=rf"Invalid --exclude pattern .*{message}"):
+        frigobar.preview_frigobar(str(source / "script.py"), str(tmp_path / "dist"), exclude=[pattern])
 
 
 @pytest.mark.parametrize(
