@@ -10,6 +10,7 @@ authors = [
     {name="ubalklen", email="42127323+ubalklen@users.noreply.github.com"},
 ]
 readme = "readme.md"
+requires-python = ">=3.13"
 dependencies = [
     "pathspec>=0.12.1",
 ]
