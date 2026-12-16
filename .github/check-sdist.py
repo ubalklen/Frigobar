@@ -1,25 +1,10 @@
-import re
 import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
 from pathlib import Path
-from urllib.parse import urlsplit
 
-
-PUBLIC_HOSTS = {"pypi.org", "files.pythonhosted.org"}
-
-
-def lock_strings(value):
-    if isinstance(value, dict):
-        for item in value.values():
-            yield from lock_strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from lock_strings(item)
-    elif isinstance(value, str):
-        yield value
+from check_lock import LockError, validate_lock
 
 
 def main(distribution_directory):
@@ -41,13 +26,10 @@ def main(distribution_directory):
         if data != revision_lock:
             raise SystemExit("The source archive's uv.lock differs from Git")
 
-        lock = tomllib.loads(data.decode("utf-8"))
-        values = lock_strings(lock)
-        for value in values:
-            for url in re.findall(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+", value):
-                parsed = urlsplit(url)
-                if parsed.scheme != "https" or parsed.netloc not in PUBLIC_HOSTS:
-                    raise SystemExit("The source archive's uv.lock uses a non-PyPI URL")
+        try:
+            validate_lock(data)
+        except LockError as error:
+            raise SystemExit(f"The source archive's {error}") from None
 
         archive.extractall(directory, filter="data")
         subprocess.run(
