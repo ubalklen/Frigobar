@@ -32,5 +32,8 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["frigobar"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/tests/script_folder/data"]
+
 [tool.ruff]
 line-length = 99
